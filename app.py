@@ -1,201 +1,166 @@
 import os
 import tempfile
 import streamlit as st
+from datasets import Dataset
+
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain_community.retrievers import BM25Retriever
+from langchain.retrievers import EnsembleRetriever, ContextualCompressionRetriever
+from langchain.retrievers.document_compressors import CrossEncoderReranker
+from langchain_community.cross_encoders import HuggingFaceCrossEncoder
 from langchain_ollama import ChatOllama
-from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 
-# Page Configuration
+# RAGAS Imports
+from ragas import evaluate
+from ragas.metrics import Faithfulness, AnswerRelevancy
+from ragas.llms import LangchainLLMWrapper
+from ragas.embeddings import LangchainEmbeddingsWrapper
+
 st.set_page_config(
-    page_title="DocuMind AI • Local PDF RAG",
-    page_icon="🧠",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+    page_title="DocuMind AI Pro — Hybrid RAG & Evaluation", layout="wide")
+st.title("DocuMind AI Pro — Hybrid Search, Reranking & RAGAS Eval")
 
-# Custom CSS for cleaner UI
-st.markdown("""
-<style>
-    .stChatMessage {
-        border-radius: 12px;
-        padding: 10px 14px;
-        margin-bottom: 10px;
-    }
-    div.stButton > button {
-        border-radius: 8px;
-        font-weight: 500;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-# Header
-st.title("🧠 DocuMind AI — Local Multi-PDF Assistant")
-st.caption("100% Offline RAG powered by Llama 3.2, HuggingFace & LangChain")
-
-# Sidebar
+# Sidebar Configuration
 with st.sidebar:
-    st.header("📂 Document Center")
-    uploaded_files = st.file_uploader(
-        "Upload PDF files", type="pdf", accept_multiple_files=True
+    st.header("Pipeline Settings")
+    uploaded_files = st.file_uploader("Upload PDF Documents", type=[
+                                      "pdf"], accept_multiple_files=True)
+    temperature = st.slider("LLM Temperature", 0.0, 1.0, 0.2, 0.1)
+    top_k = st.slider("Final Reranked Chunks (k)", 2, 8, 4)
+    bm25_weight = st.slider("Keyword (BM25) Weight", 0.0, 1.0, 0.4, 0.1)
+    vector_weight = round(1.0 - bm25_weight, 1)
+    st.caption(f"Vector Search Weight: {vector_weight}")
+    enable_ragas = st.checkbox(
+        "Run Live RAGAS Evaluation (Slower)", value=False)
+
+
+@st.cache_resource
+def load_models():
+    embeddings = HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2")
+    cross_encoder = HuggingFaceCrossEncoder(
+        model_name="cross-encoder/ms-marco-MiniLM-L-6-v2")
+    return embeddings, cross_encoder
+
+
+embeddings, cross_encoder = load_models()
+
+
+def build_hybrid_rerank_retriever(files, k, w_bm25, w_vec):
+    all_docs = []
+    for file in files:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(file.read())
+            tmp_path = tmp.name
+        loader = PyPDFLoader(tmp_path)
+        docs = loader.load()
+        for d in docs:
+            d.metadata["source"] = file.name
+        all_docs.extend(docs)
+        os.remove(tmp_path)
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=800, chunk_overlap=150)
+    chunks = splitter.split_documents(all_docs)
+
+    # 1. Sparse Retriever (BM25)
+    bm25_retriever = BM25Retriever.from_documents(chunks)
+    bm25_retriever.k = k * 2
+
+    # 2. Dense Retriever (Vector Search)
+    vectorstore = Chroma.from_documents(chunks, embeddings)
+    vector_retriever = vectorstore.as_retriever(search_kwargs={"k": k * 2})
+
+    # 3. Hybrid Ensemble Retriever
+    ensemble_retriever = EnsembleRetriever(
+        retrievers=[bm25_retriever, vector_retriever],
+        weights=[w_bm25, w_vec]
     )
 
-    st.divider()
-    st.subheader("⚙️ Model Settings")
-    temperature = st.slider(
-        "Temperature (Creativity)", min_value=0.0, max_value=1.0, value=0.3, step=0.1,
-        help="Lower values give more factual answers strictly from the PDF."
+    # 4. Cross-Encoder Reranker
+    compressor = CrossEncoderReranker(model=cross_encoder, top_n=k)
+    compression_retriever = ContextualCompressionRetriever(
+        base_compressor=compressor,
+        base_retriever=ensemble_retriever
     )
-    chunk_k = st.slider(
-        "Context Chunks (k)", min_value=2, max_value=6, value=4,
-        help="Number of document sections retrieved per question."
+    return compression_retriever
+
+
+def compute_ragas_scores(question, answer, contexts, llm, emb):
+    eval_data = Dataset.from_dict({
+        "question": [question],
+        "answer": [answer],
+        "contexts": [contexts]
+    })
+    evaluator_llm = LangchainLLMWrapper(llm)
+    evaluator_emb = LangchainEmbeddingsWrapper(emb)
+    result = evaluate(
+        dataset=eval_data,
+        metrics=[Faithfulness(), AnswerRelevancy()],
+        llm=evaluator_llm,
+        embeddings=evaluator_emb
     )
+    return result.to_pandas().iloc[0]
 
-    if uploaded_files and "total_pages" in st.session_state:
-        st.divider()
-        st.subheader("📊 Knowledge Base Stats")
-        col1, col2 = st.columns(2)
-        col1.metric("Files", len(uploaded_files))
-        col2.metric("Total Pages", st.session_state.total_pages)
 
-    st.divider()
-    col_clear, col_dl = st.columns(2)
-    with col_clear:
-        if st.button("🗑️ Clear Chat", use_container_width=True):
-            st.session_state.messages = []
-            st.rerun()
-
-    with col_dl:
-        if st.session_state.get("messages"):
-            chat_export = "\n\n".join(
-                f"**{m['role'].upper()}:** {m['content']}" for m in st.session_state.messages
+if uploaded_files:
+    if "retriever" not in st.session_state or st.sidebar.button("Rebuild Index"):
+        with st.spinner("Building Hybrid Index & Loading Cross-Encoder..."):
+            st.session_state.retriever = build_hybrid_rerank_retriever(
+                uploaded_files, top_k, bm25_weight, vector_weight
             )
-            st.download_button(
-                "💾 Export",
-                data=chat_export,
-                file_name="rag_chat_history.md",
-                mime="text/markdown",
-                use_container_width=True
-            )
+        st.success("Hybrid Search + Reranker Ready!")
 
-# Helper function to handle query generation
+    query = st.chat_input("Ask a question across your PDFs...")
+    if query:
+        with st.chat_message("user"):
+            st.write(query)
 
-
-def generate_response(query_text):
-    st.session_state.messages.append({"role": "user", "content": query_text})
-    with st.chat_message("user"):
-        st.markdown(query_text)
-
-    with st.chat_message("assistant"):
-        retrieved_docs = st.session_state.vector_store.similarity_search(
-            query_text, k=chunk_k)
-        context_text = "\n\n".join(
-            f"[File: {d.metadata.get('source_file', 'Unknown')}, Page: {d.metadata.get('page', 0) + 1}]\n{d.page_content}"
-            for d in retrieved_docs
-        )
-
-        prompt = ChatPromptTemplate.from_template("""You are a precise research assistant. Answer the question based strictly on the provided context. If the answer is not in the context, say so clearly.
+        llm = ChatOllama(model="llama3.2", temperature=temperature)
+        prompt = ChatPromptTemplate.from_template(
+            """Answer the question strictly using the provided context. If the answer is not in the context, say you do not know.
 
 Context:
 {context}
 
 Question: {question}
-Answer:""")
-
-        llm = ChatOllama(model="llama3.2", temperature=temperature)
-        chain = prompt | llm
-
-        # Stream response live
-        answer = st.write_stream(
-            chunk.content for chunk in chain.stream({"context": context_text, "question": query_text})
+Answer:"""
         )
 
-        # Extract unique source citations
-        sources = []
-        seen = set()
-        for d in retrieved_docs:
-            file_name = d.metadata.get("source_file", "Unknown")
-            page_num = d.metadata.get("page", 0) + 1
-            key = (file_name, page_num)
-            if key not in seen:
-                seen.add(key)
-                sources.append({"file": file_name, "page": page_num})
+        with st.chat_message("assistant"):
+            retrieved_docs = st.session_state.retriever.invoke(query)
+            context_texts = [doc.page_content for doc in retrieved_docs]
+            formatted_context = "\n\n---\n\n".join(context_texts)
 
-        if sources:
-            with st.expander("📚 View Source Citations"):
-                for src in sources:
-                    st.markdown(
-                        f"- **{src['file']}** — Page **{src['page']}**")
+            chain = prompt | llm | StrOutputParser()
+            response_placeholder = st.empty()
+            full_answer = ""
+            for chunk in chain.stream({"context": formatted_context, "question": query}):
+                full_answer += chunk
+                response_placeholder.markdown(full_answer)
 
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": answer,
-        "sources": sources
-    })
+            # Source Citations
+            with st.expander("View Reranked Source Citations"):
+                for i, doc in enumerate(retrieved_docs, 1):
+                    src = doc.metadata.get("source", "Unknown")
+                    page = doc.metadata.get("page", 0) + 1
+                    st.markdown(f"**[{i}] {src} (Page {page})**")
+                    st.caption(doc.page_content[:300] + "...")
 
-
-# Main App Logic
-if uploaded_files:
-    current_files = sorted([f.name for f in uploaded_files])
-
-    if "vector_store" not in st.session_state or st.session_state.get("file_names") != current_files:
-        with st.spinner("Indexing PDFs into local vector store..."):
-            all_docs = []
-            for uploaded_file in uploaded_files:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-                    tmp_file.write(uploaded_file.getvalue())
-                    tmp_path = tmp_file.name
-
-                loader = PyPDFLoader(tmp_path)
-                docs = loader.load()
-                for doc in docs:
-                    doc.metadata["source_file"] = uploaded_file.name
-                all_docs.extend(docs)
-                os.remove(tmp_path)
-
-            texts = RecursiveCharacterTextSplitter(
-                chunk_size=1000, chunk_overlap=200
-            ).split_documents(all_docs)
-
-            embeddings = HuggingFaceEmbeddings(
-                model_name="sentence-transformers/all-MiniLM-L6-v2")
-            st.session_state.vector_store = InMemoryVectorStore.from_documents(
-                texts, embeddings)
-            st.session_state.file_names = current_files
-            st.session_state.total_pages = len(all_docs)
-            st.session_state.messages = []
-        st.rerun()
-
-    # Quick Prompt Suggestions when chat is empty
-    if not st.session_state.messages:
-        st.markdown("#### ✨ Quick Prompts")
-        q_col1, q_col2, q_col3 = st.columns(3)
-        selected_prompt = None
-        if q_col1.button("📝 Summarize the key points", use_container_width=True):
-            selected_prompt = "Provide a clear, structured summary of the key points in these documents."
-        if q_col2.button("🔬 Extract methodology & findings", use_container_width=True):
-            selected_prompt = "What are the main methodologies, experiments, or findings discussed?"
-        if q_col3.button("📌 List 5 important takeaways", use_container_width=True):
-            selected_prompt = "List the 5 most important takeaways or facts from the text."
-
-        if selected_prompt:
-            generate_response(selected_prompt)
-            st.rerun()
-
-    # Display Chat History
-    for message in st.session_state.messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
-            if message.get("sources"):
-                with st.expander("📚 View Source Citations"):
-                    for src in message["sources"]:
-                        st.markdown(
-                            f"- **{src['file']}** — Page **{src['page']}**")
-
-    # Chat Input
-    if query := st.chat_input("Ask anything about your PDFs..."):
-        generate_response(query)
+            # RAGAS Evaluation
+            if enable_ragas:
+                with st.spinner("Calculating RAGAS Faithfulness & Answer Relevancy..."):
+                    scores = compute_ragas_scores(
+                        query, full_answer, context_texts, llm, embeddings)
+                    col1, col2 = st.columns(2)
+                    col1.metric("Faithfulness Score",
+                                f"{scores['faithfulness']:.2f}")
+                    col2.metric("Answer Relevancy",
+                                f"{scores['answer_relevancy']:.2f}")
 else:
-    st.info("👈 Upload one or more PDF files from the **Document Center** on the left to start chatting.")
+    st.info("Upload one or more PDF files from the sidebar to initialize the Hybrid RAG pipeline.")
